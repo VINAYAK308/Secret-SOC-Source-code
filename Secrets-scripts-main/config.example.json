@@ -1,0 +1,9 @@
+{
+  "database": {
+    "host": "localhost",
+    "port": 5433,
+    "dbname": "secrets_db",
+    "user": "secretscan",
+    "password": "replace_with_database_password"
+  }
+}

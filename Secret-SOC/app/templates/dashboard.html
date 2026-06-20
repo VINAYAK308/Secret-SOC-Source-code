@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% block head %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+{% endblock %}
+{% block content %}
+<div class="page page--dashboard">
+  <header class="page-header page-header--dashboard">
+    <div class="page-header__lead">
+      <h1 class="page-title">Dashboard</h1>
+      <p class="page-desc">Overview of secret detections across scanned repositories.</p>
+    </div>
+    <div class="dashboard-filters">
+      {% set filter_prefix = "dashboard" %}
+      {% set filter_show_search = false %}
+      {% include "partials/faceted-filter-toolbar.html" %}
+    </div>
+  </header>
+
+  <div id="dashboard-loading" class="loading-state">Loading dashboard…</div>
+
+  <div id="dashboard-content" class="dashboard-content is-hidden">
+    <div class="stat-grid">
+      <article class="stat-card stat-card--total">
+        <p class="stat-card__label">Total Secrets</p>
+        <p id="stat-total" class="stat-card__value">0</p>
+      </article>
+      <article class="stat-card stat-card--critical">
+        <p class="stat-card__label">Critical Exposures</p>
+        <p id="stat-critical" class="stat-card__value">0</p>
+      </article>
+      <article class="stat-card stat-card--incidents">
+        <p class="stat-card__label">Active Incidents</p>
+        <p id="stat-incidents" class="stat-card__value">0</p>
+      </article>
+      <article class="stat-card stat-card--repos">
+        <p class="stat-card__label">Repos Scanned</p>
+        <p id="stat-repos" class="stat-card__value">0</p>
+      </article>
+    </div>
+
+    <div class="dashboard-charts-grid">
+      <section class="card card--flat chart-panel chart-panel--full">
+        <header class="card__header">
+          <h3 class="card__title">Detection Trend</h3>
+          <p class="card__subtitle">Secrets detected over time by severity</p>
+        </header>
+        <div id="trend-empty" class="chart-state is-hidden">No trend data for current filters.</div>
+        <div id="trend-chart-wrap" class="chart-panel__canvas">
+          <canvas id="trend-chart"></canvas>
+        </div>
+      </section>
+
+      <section class="card card--flat chart-panel">
+        <header class="card__header">
+          <h3 class="card__title">Secret Type Distribution</h3>
+          <p class="card__subtitle">Active secret exposures by type</p>
+        </header>
+        <div id="types-empty" class="chart-state is-hidden">No active secret data.</div>
+        <div id="types-chart-wrap" class="chart-panel__canvas" style="position: relative; height: 320px;">
+          <canvas id="types-chart"></canvas>
+        </div>
+      </section>
+
+      <section class="card card--flat chart-panel">
+        <header class="card__header"
+          style="display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4);">
+          <div>
+            <h3 class="card__title" id="risky-title">Repository Exposure Profile</h3>
+            <p class="card__subtitle" id="risky-subtitle">Top repositories by active secret exposures</p>
+          </div>
+          <button id="risky-reset" class="btn btn--ghost btn--sm is-hidden"
+            style="flex-shrink: 0; padding: var(--space-2) var(--space-3); font-weight: 600; border: 1px solid var(--border);">←
+            Back to Severity</button>
+        </header>
+        <div id="risky-empty" class="chart-state is-hidden">No active secret data.</div>
+        <div id="risky-chart-wrap" class="chart-panel__canvas">
+          <canvas id="risky-chart"></canvas>
+        </div>
+      </section>
+
+      <section class="card card--flat chart-panel">
+        <header class="card__header">
+          <h3 class="card__title">Scanning Operations Overview</h3>
+          <p class="card__subtitle">Scans conducted per repository by pipeline status</p>
+        </header>
+        <div id="scans-empty" class="chart-state is-hidden">No scan run data.</div>
+        <div id="scans-chart-wrap" class="chart-panel__canvas">
+          <canvas id="scans-chart"></canvas>
+        </div>
+      </section>
+
+      <section class="card card--flat chart-panel">
+        <header class="card__header">
+          <h3 class="card__title">Alert Status Distribution</h3>
+          <p class="card__subtitle">Active secret exposures by notification state</p>
+        </header>
+        <div id="alerts-empty" class="chart-state is-hidden">No active alert data.</div>
+        <div id="alerts-chart-wrap" class="chart-panel__canvas" style="position: relative; height: 320px;">
+          <canvas id="alerts-chart"></canvas>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/js/faceted-filter.js?v=1.0.1"></script>
+<script src="/static/js/findings-filters.js?v=1.0.1"></script>
+<script src="/static/js/dashboard.js?v=1.0.29"></script>
+{% endblock %}
