@@ -6,8 +6,13 @@ import time
 import random
 import argparse
 import requests
-from dotenv import load_dotenv
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dotenv import load_dotenv
+from validation_thresholds import (
+    annotate_thresholds,
+    get_confidence_min,
+    get_severity_min,
+)
 
 # ---------------- ENV ----------------
 load_dotenv()
@@ -578,7 +583,7 @@ def process_findings(findings, workers=1, retries=6, max_tokens=220):
                 }
 
             enriched = dict(item) if isinstance(item, dict) else {"raw_finding": item}
-            enriched["validation"] = validation
+            enriched["validation"] = annotate_thresholds(validation)
             results.append(enriched)
 
     return results
@@ -600,6 +605,7 @@ def main():
 
     print(f"[*] Total findings: {len(findings)}")
     print(f"[*] Provider: Groq | Model: {GROQ_MODEL}")
+    print(f"[*] Thresholds: confidence_min={get_confidence_min()} severity_min={get_severity_min()}")
     print(f"[*] Workers={max(1, args.workers)} Retries={max(1, args.retries)} MaxTokens={max(32, args.max_tokens)}")
     print("[*] Running validation...")
 
@@ -620,9 +626,15 @@ def main():
         if isinstance(r.get("validation"), dict) and r["validation"].get("ok") is True
     )
     fail_count = len(validated) - ok_count
+    below_threshold = sum(
+        1 for r in validated
+        if isinstance(r.get("validation"), dict)
+        and r["validation"].get("ok") is True
+        and r["validation"].get("meets_thresholds") is False
+    )
 
     print(f"[✔] Validation complete: {output_file}")
-    print(f"[*] Stats -> ok: {ok_count}, failed: {fail_count}")
+    print(f"[*] Stats -> ok: {ok_count}, failed: {fail_count}, below_threshold: {below_threshold}")
 
 
 if __name__ == "__main__":

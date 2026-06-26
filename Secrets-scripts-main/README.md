@@ -95,6 +95,10 @@ SMTP_FROM=your_email@example.com
 SECURITY_TEAM_NAME=Security team
 ALERT_REMINDER_DAYS=7
 SKIP_EMAIL_DOMAINS=users.noreply.github.com,noreply.github.com
+
+# Validation thresholds (0 disables a filter)
+CONFIDENCE_MIN=0.6
+SEVERITY_MIN=7
 ```
 
 Create a local `config.json` from the example database configuration:
@@ -104,6 +108,31 @@ cp config.example.json config.json
 ```
 
 `database.py` reads database settings from `config.json`, with `DB_PASSWORD` overriding the password in that file.
+
+## Validation thresholds
+
+Optional filters applied after Groq validation:
+
+| Variable | Default in `.env.example` | Meaning |
+|----------|---------------------------|---------|
+| `CONFIDENCE_MIN` | `0.6` | Skip findings with Groq confidence below this value |
+| `SEVERITY_MIN` | `7` | Skip findings with `risk_score` below this value (7+ = High/Critical) |
+
+Set either variable to `0` to disable that filter.
+
+These thresholds are used when:
+- annotating validation results in `validate_findings.py`
+- filtering enriched output in `attribute_secrets.py`
+- sending email alerts in `workflow.py`
+
+Severity mapping in the dashboard:
+
+| `risk_score` | Severity |
+|--------------|----------|
+| 9–10 | Critical |
+| 7–8 | High |
+| 4–6 | Medium |
+| 1–3 | Low |
 
 ## Running A Scan
 

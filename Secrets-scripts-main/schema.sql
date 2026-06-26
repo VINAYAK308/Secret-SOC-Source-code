@@ -339,6 +339,8 @@ SELECT
     g.committer_name,
     g.committer_email,
     g.commit_hash,
+    v.confidence,
+    v.risk_score,
     v.verdict,
     v.verdict_legacy,
     v.secret_kind,

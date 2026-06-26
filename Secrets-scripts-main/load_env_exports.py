@@ -22,6 +22,8 @@ KEYS = (
     "SMTP_PASSWORD",
     "SMTP_FROM",
     "ALERT_REMINDER_DAYS",
+    "CONFIDENCE_MIN",
+    "SEVERITY_MIN",
 )
 
 

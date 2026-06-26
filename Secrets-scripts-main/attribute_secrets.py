@@ -29,6 +29,8 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+from validation_thresholds import get_confidence_min, get_severity_min
 # ---------------------------- IO ----------------------------
 
 def load_json(path):
@@ -242,7 +244,7 @@ def attribute_finding(repo_path, item):
 
 # -------------------- filtering -----------------------------
 
-def should_include(item, allowed_verdicts, severity_min):
+def should_include(item, allowed_verdicts, severity_min, confidence_min):
     if not isinstance(item, dict):
         return False
     v = item.get("validation") or {}
@@ -251,9 +253,15 @@ def should_include(item, allowed_verdicts, severity_min):
         risk = int(v.get("risk_score", 0) or 0)
     except (ValueError, TypeError):
         risk = 0
+    try:
+        confidence = float(v.get("confidence", 0) or 0)
+    except (ValueError, TypeError):
+        confidence = 0.0
     if allowed_verdicts and verdict not in allowed_verdicts:
         return False
     if severity_min and risk < severity_min:
+        return False
+    if confidence_min > 0 and confidence < confidence_min:
         return False
     return True
 
@@ -465,9 +473,16 @@ def main():
         help="Markdown alert output path")
     parser.add_argument("--filter-verdict", default="VALID_CANDIDATE,LOW_CONFIDENCE",
         help="Comma-separated verdicts to attribute. Use 'all' for everything.")
-    parser.add_argument("--severity-min", type=int, default=0,
-        help="Skip findings with risk_score below this value")
+    parser.add_argument("--severity-min", type=int, default=None,
+        help="Skip findings with risk_score below this value (default: SEVERITY_MIN env or 0)")
+    parser.add_argument("--confidence-min", type=float, default=None,
+        help="Skip findings with confidence below this value (default: CONFIDENCE_MIN env or 0)")
     args = parser.parse_args()
+
+    severity_min = args.severity_min if args.severity_min is not None else get_severity_min()
+    confidence_min = (
+        args.confidence_min if args.confidence_min is not None else get_confidence_min()
+    )
 
     if not os.path.isdir(args.repo_path):
         print(f"[!] Repo path not found: {args.repo_path}", file=sys.stderr)
@@ -492,7 +507,7 @@ def main():
     print(f"[*] Repo path: {args.repo_path}")
     print(f"[*] Filter verdict: "
           f"{sorted(allowed_verdicts) if allowed_verdicts else 'all'}  "
-          f"Severity min: {args.severity_min}")
+          f"Severity min: {severity_min}  Confidence min: {confidence_min}")
 
     out_check, _, _ = run_git(args.repo_path, ["rev-parse", "--is-shallow-repository"])
     if out_check.strip() == "true":
@@ -501,7 +516,7 @@ def main():
 
     attributed, skipped, failed = [], 0, 0
     for item in findings:
-        if not should_include(item, allowed_verdicts, args.severity_min):
+        if not should_include(item, allowed_verdicts, severity_min, confidence_min):
             skipped += 1
             continue
         attribution = attribute_finding(args.repo_path, item)
@@ -519,7 +534,8 @@ def main():
         "skipped_by_filter": skipped,
         "attribution_failures": failed,
         "filter_verdict": sorted(allowed_verdicts) if allowed_verdicts else "all",
-        "severity_min": args.severity_min,
+        "severity_min": severity_min,
+        "confidence_min": confidence_min,
     }
 
     if not any([args.output, args.enriched_json, args.blame_json,

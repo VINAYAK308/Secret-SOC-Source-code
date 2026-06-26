@@ -35,6 +35,7 @@ import psycopg2
 from dotenv import load_dotenv
 
 from database import is_git_internal_path, load_config
+from validation_thresholds import get_confidence_min, get_severity_min, meets_thresholds
 
 load_dotenv()
 
@@ -981,12 +982,22 @@ def fetch_alert_queue(
             params,
         )
     rows = fetchall_dicts(cur)
-    return [
-        r
-        for r in rows
-        if is_sendable_email(primary_to_email(r))
-        and not is_git_internal_path(r.get("file_path") or "")
-    ]
+    filtered = []
+    for row in rows:
+        if not is_sendable_email(primary_to_email(row)):
+            continue
+        if is_git_internal_path(row.get("file_path") or ""):
+            continue
+        validation = {
+            "ok": True,
+            "confidence": row.get("confidence"),
+            "risk_score": row.get("risk_score"),
+        }
+        passes, _reason = meets_thresholds(validation)
+        if not passes:
+            continue
+        filtered.append(row)
+    return filtered
 
 
 def process_alert_row(
@@ -1083,6 +1094,11 @@ def run_send_alerts(
                 )
                 alert_type = "reminder" if reminders else "initial"
                 scope = f" repo={repo_name}" if repo_name else ""
+                logger.info(
+                    "Alert thresholds: confidence_min=%s severity_min=%s",
+                    get_confidence_min(),
+                    get_severity_min(),
+                )
                 logger.info(
                     "Alert queue (%s%s): %d row(s)", alert_type, scope, len(queue)
                 )
