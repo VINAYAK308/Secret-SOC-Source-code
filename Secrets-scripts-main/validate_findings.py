@@ -95,6 +95,207 @@ def backoff_sleep(attempt, cap=20):
     time.sleep(min(2 ** attempt, cap) + random.uniform(0, 0.4))
 
 
+PATH_SIGNAL_MARKERS = (
+    "test", "tests", "spec", "specs", "__tests__", "testing",
+    "doc", "docs", "documentation", "example", "examples",
+    "demo", "sample", "samples", "mock", "mocks", "fixture",
+    "fixtures", "sandbox", "playground", "tutorial",
+)
+
+CONTEXT_HINT_PHRASES = (
+    "educational purposes",
+    "deliberately exposed secrets",
+    "for testing only",
+    "not a real",
+    "placeholder",
+    "example only",
+    "dummy",
+    "fake",
+    "do not use in production",
+)
+
+SNIPPET_PRESERVE_KEYWORDS = (
+    "example", "test", "dummy", "fake", "placeholder", "sample",
+    "educational", "demo", "not real", "changeme", "redacted",
+)
+
+
+def _normalize_path(path):
+    return str(path or "").replace("\\", "/")
+
+
+def _path_parts(path):
+    return [part for part in _normalize_path(path).strip("/").split("/") if part]
+
+
+def _is_test_like_path(path):
+    lower = _normalize_path(path).lower()
+    return any(marker in lower for marker in PATH_SIGNAL_MARKERS)
+
+
+def _extract_path_signals(path):
+    signals = []
+    seen = set()
+    for part in _path_parts(path):
+        lower = part.lower()
+        for marker in PATH_SIGNAL_MARKERS:
+            if marker in lower and marker not in seen:
+                signals.append(part)
+                seen.add(marker)
+                break
+    return signals
+
+
+def _format_path_for_model(path, max_tail_parts=4):
+    parts = _path_parts(path)
+    if not parts:
+        return path
+
+    signal_parts = _extract_path_signals(path)
+    tail_parts = parts[-max_tail_parts:]
+    merged = []
+    seen = set()
+    for part in signal_parts + tail_parts:
+        if part not in seen:
+            merged.append(part)
+            seen.add(part)
+    return "/".join(merged)
+
+
+def _extract_context_hints(context, file_path=None):
+    blob = json.dumps(context or {}, ensure_ascii=False).lower()
+    if file_path:
+        blob += " " + _normalize_path(file_path).lower()
+
+    hints = []
+    for phrase in CONTEXT_HINT_PHRASES:
+        if phrase in blob:
+            hints.append(phrase)
+
+    for marker in PATH_SIGNAL_MARKERS:
+        if marker in blob:
+            hint = f"path_marker:{marker}"
+            if hint not in hints:
+                hints.append(hint)
+
+    return hints[:10]
+
+
+def _trim_text(text, max_len=220):
+    text = str(text or "").strip()
+    if len(text) <= max_len:
+        return text
+
+    lower = text.lower()
+    for keyword in SNIPPET_PRESERVE_KEYWORDS:
+        idx = lower.find(keyword)
+        if idx == -1:
+            continue
+        start = max(0, idx - 40)
+        end = min(len(text), idx + len(keyword) + 80)
+        window = text[start:end].strip()
+        if len(window) <= max_len:
+            prefix = "..." if start > 0 else ""
+            suffix = "..." if end < len(text) else ""
+            return f"{prefix}{window}{suffix}"
+
+    return text[: max_len - 3] + "..."
+
+
+def _trim_defined_snippets(snippets, max_items=6):
+    if not isinstance(snippets, list):
+        return [_trim_text(snippets)] if snippets else []
+    return [_trim_text(s) for s in snippets[:max_items]]
+
+
+def _trim_used_snippets(snippets, max_items=5):
+    if not isinstance(snippets, list):
+        return []
+    trimmed = []
+    for entry in snippets[:max_items]:
+        if isinstance(entry, dict):
+            trimmed.append({
+                "line": entry.get("line"),
+                "code": _trim_text(entry.get("code")),
+            })
+        else:
+            trimmed.append(_trim_text(entry))
+    return trimmed
+
+
+def _prioritize_used_in(entries, max_items=6):
+    valid = [entry for entry in entries if isinstance(entry, dict)]
+    if len(valid) <= max_items:
+        return valid
+
+    selected = []
+    prod_like = [entry for entry in valid if not _is_test_like_path(entry.get("file"))]
+    test_like = [entry for entry in valid if _is_test_like_path(entry.get("file"))]
+
+    if prod_like:
+        selected.append(prod_like[0])
+    if test_like:
+        selected.append(test_like[0])
+
+    seen_paths = {_normalize_path(entry.get("file")) for entry in selected}
+    for entry in valid:
+        if len(selected) >= max_items:
+            break
+        path = _normalize_path(entry.get("file"))
+        if path and path not in seen_paths:
+            selected.append(entry)
+            seen_paths.add(path)
+
+    return selected[:max_items]
+
+
+def build_validation_payload(item):
+    """
+    Build a minimal finding payload for Groq validation.
+    Keeps only fields needed for classification, preserves path/context hints,
+    and trims large blobs without dropping high-signal evidence.
+    """
+    if not isinstance(item, dict):
+        return {"secret": str(item)}
+
+    full_file = item.get("file")
+    context = item.get("context") or {}
+    path_signals = _extract_path_signals(full_file)
+    context_hints = _extract_context_hints(context, full_file)
+
+    defined_in = []
+    for entry in (context.get("defined_in") or [])[:3]:
+        if not isinstance(entry, dict):
+            continue
+        defined_in.append({
+            "file": _format_path_for_model(entry.get("file")),
+            "code_snippet": _trim_defined_snippets(entry.get("code_snippet")),
+        })
+
+    used_in = []
+    for entry in _prioritize_used_in(context.get("used_in") or []):
+        used_in.append({
+            "file": _format_path_for_model(entry.get("file")),
+            "lines": (entry.get("lines") or [])[:5],
+            "code_snippet": _trim_used_snippets(entry.get("code_snippet")),
+        })
+
+    payload = {
+        "secret": item.get("secret"),
+        "file": _format_path_for_model(full_file),
+        "line": item.get("line"),
+        "tool": item.get("tool"),
+        "rule": item.get("rule"),
+        "path_signals": path_signals or None,
+        "context_hints": context_hints or None,
+        "context": {
+            "defined_in": defined_in,
+            "used_in": used_in,
+        },
+    }
+    return {k: v for k, v in payload.items() if v is not None}
+
+
 def to_legacy_verdict(v):
     """
     Legacy mapping:
@@ -235,7 +436,8 @@ def apply_deterministic_overrides(item, validation):
     return validation
 
 
-def call_groq(secret_obj, retries=6, max_tokens=220):
+def call_groq(item, retries=6, max_tokens=220):
+    validation_input = build_validation_payload(item)
     prompt = f"""
 Role: You are a Senior Security Analyst specializing in Secret Detection and False Positive Reduction.
 
@@ -249,6 +451,7 @@ Evaluation Criteria:
 4) Variable Naming: Does naming imply production vs example/test (e.g., stripe_prod_key vs test_key)?
 5) Usage Signal: Is it actually used in executable runtime paths?
 6) Activity Inference: Do not assume active just because it is present.
+7) Path Signals / Context Hints: Treat `path_signals` and `context_hints` as high-priority evidence for test, docs, demo, or example files.
 
 Classification Mapping:
 - VALID_CANDIDATE: likely genuine credential pattern and potentially actionable.
@@ -276,7 +479,7 @@ Rules:
 - No markdown, no extra text, JSON only.
 
 Finding:
-{json.dumps(secret_obj, indent=2)}
+{json.dumps(validation_input, indent=2)}
 """
 
     headers = {

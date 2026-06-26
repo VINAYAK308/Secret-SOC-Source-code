@@ -142,7 +142,7 @@ echo "[*] Applying database schema (idempotent)..."
 stage_start "schema.sql"
 if command -v psql >/dev/null 2>&1 && [ -n "\${PGHOST:-}" ] && [ -n "\${PGDATABASE:-}" ]; then
     export PGPASSWORD="\${PGPASSWORD:-\$DB_PASSWORD}"
-    psql -v ON_ERROR_STOP=1 -h "\$PGHOST" -p "\${PGPORT:-5433}" \\
+    psql -v ON_ERROR_STOP=1 -h "\$PGHOST" -p "\${PGPORT:-5432}" \\
         -U "\${PGUSER:-secretscan}" -d "\$PGDATABASE" -f "\$SCRIPTS/schema.sql"
 else
     echo "[!] Skipping schema — PGHOST/PGDATABASE not set"

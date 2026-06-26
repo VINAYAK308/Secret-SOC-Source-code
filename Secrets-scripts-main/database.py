@@ -51,6 +51,11 @@ def load_config(config_path: str = None) -> dict:
             "DB_PASSWORD not set — using password from config.json."
         )
 
+    env_port = os.environ.get("PGPORT")
+    if env_port is not None:
+        db_config["port"] = int(env_port)
+        logger.info("DB port loaded from PGPORT environment variable.")
+
     return db_config
 
 

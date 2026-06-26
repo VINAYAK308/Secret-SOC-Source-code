@@ -20,7 +20,7 @@ After validate_findings.py:
     python3 finding_cache.py upsert <report_dir> <repo_name> <repo_path>
 
 Environment (PostgreSQL, loaded from .env):
-    PGHOST, PGPORT (default 5433), PGDATABASE, PGUSER, PGPASSWORD or DB_PASSWORD
+    PGHOST, PGPORT (default 5432), PGDATABASE, PGUSER, PGPASSWORD or DB_PASSWORD
     Auto-load order: --env-file, $ENV_FILE, <script_dir>/.env, /opt/scripts/.env
 
 Schema:
@@ -179,7 +179,7 @@ def _db_config() -> dict:
     password = os.getenv("PGPASSWORD") or os.getenv("DB_PASSWORD")
     return {
         "host": os.getenv("PGHOST", "localhost"),
-        "port": int(os.getenv("PGPORT", "5433")),
+        "port": int(os.getenv("PGPORT", "5432")),
         "dbname": os.getenv("PGDATABASE", ""),
         "user": os.getenv("PGUSER", "secretscan"),
         "password": password,

@@ -79,7 +79,7 @@ GROQ_API_KEY=your_groq_api_key
 GROQ_MODEL=llama-3.1-8b-instant
 
 PGHOST=localhost
-PGPORT=5433
+PGPORT=5432
 PGDATABASE=secrets_db
 PGUSER=secretscan
 PGPASSWORD=your_database_password
