@@ -89,7 +89,7 @@ _CONFIG_NAMES  = {"dockerfile", ".env", "docker-compose.yml", "docker-compose.ya
 
 _IGNORE_DIRS   = {"venv", "node_modules", ".git", "__pycache__", "dist", "build"}
 _INDEX_FILE    = ".codegraph_index.pkl"
-_INDEX_VER     = 5  # bumped: new language support
+_INDEX_VER     = 6  # bumped: scope-aware variable names
 
 # ── Tree-sitter AST query strings per language ───────────────────────────────
 # Each query captures variable/constant definitions as capture name "@n".
@@ -134,6 +134,81 @@ _TS_DEF = {
     ".zsh":  "(variable_assignment name: (variable_name) @n)",
 }
 _TS_ID = "(identifier) @id"
+
+# ── Scope-bearing AST node types per language ─────────────────────────────────
+# These are tree-sitter node types that introduce a new variable scope.
+# Used to walk up from a variable node and find its enclosing function/method.
+
+_SCOPE_NODES = {
+    ".py":   ("function_definition", "class_definition"),
+    ".js":   ("function_declaration", "function", "arrow_function",
+              "method_definition", "class_declaration"),
+    ".mjs":  ("function_declaration", "function", "arrow_function",
+              "method_definition", "class_declaration"),
+    ".ts":   ("function_declaration", "function", "arrow_function",
+              "method_definition", "class_declaration"),
+    ".tsx":  ("function_declaration", "function", "arrow_function",
+              "method_definition", "class_declaration"),
+    ".java": ("method_declaration", "constructor_declaration",
+              "class_declaration"),
+    ".go":   ("function_declaration", "method_declaration",
+              "func_literal"),
+    ".rs":   ("function_item", "impl_item", "closure_expression"),
+    ".c":    ("function_definition",),
+    ".h":    ("function_definition",),
+    ".cpp":  ("function_definition",),
+    ".cc":   ("function_definition",),
+    ".cxx":  ("function_definition",),
+    ".hpp":  ("function_definition",),
+    ".cs":   ("method_declaration", "constructor_declaration",
+              "class_declaration"),
+    ".rb":   ("method", "singleton_method", "class", "module"),
+    ".php":  ("function_definition", "method_declaration",
+              "class_declaration"),
+    ".sh":   ("function_definition",),
+    ".bash": ("function_definition",),
+    ".zsh":  ("function_definition",),
+}
+
+# ── AST node child field names that hold the function/method name ─────────────
+_SCOPE_NAME_FIELDS = ("name", "declarator")
+
+
+def _get_enclosing_scope(node, ext: str) -> str:
+    """
+    Walk up the tree-sitter AST from `node` and return a '::'-joined
+    scope chain for the nearest enclosing function/method/class.
+
+    Returns "<module>" for module-level (no enclosing scope).
+    Examples:
+        - Module-level variable  → "<module>"
+        - Inside func_a          → "func_a"
+        - Inside MyClass.method  → "MyClass::method"   (Python)
+        - Nested function        → "outer::inner"
+    """
+    scope_types = _SCOPE_NODES.get(ext, ())
+    if not scope_types:
+        return "<module>"
+
+    parts = []
+    cur = node.parent
+    while cur is not None:
+        if cur.type in scope_types:
+            name_node = None
+            for field in _SCOPE_NAME_FIELDS:
+                name_node = cur.child_by_field_name(field)
+                if name_node is not None:
+                    break
+            if name_node is not None:
+                parts.append(name_node.text.decode("utf-8", errors="ignore"))
+            else:
+                parts.append(f"<anon@{cur.start_point[0]+1}>")
+        cur = cur.parent
+
+    if not parts:
+        return "<module>"
+    parts.reverse()
+    return "::".join(parts)
 
 # ── Process-local tree-sitter caches (fresh per OS process, no pickling) ──────
 
@@ -271,13 +346,30 @@ def _parse_config(file_path: str, lines: list):
 
 def _caps(query, root):
     """Normalize tree-sitter captures across API versions."""
-    raw = query.captures(root)
+    try:
+        from tree_sitter import QueryCursor
+        cursor = QueryCursor(query)
+        raw = cursor.captures(root)
+    except (ImportError, TypeError):
+        raw = query.captures(root)
     if isinstance(raw, dict):
         return [(n, name) for name, nodes in raw.items() for n in nodes]
     return raw  # already list of (node, name)
 
 
 # ── Module-level parse worker (picklable for ProcessPoolExecutor) ─────────────
+
+def _scoped_name(scope: str, bare: str) -> str:
+    """Build a scope-qualified variable key for the graph.
+
+    Module-level variables keep their bare name so that cross-file
+    references (e.g. imports, module.exports) continue to match.
+    Local variables get prefixed: ``func_a::x``.
+    """
+    if scope == "<module>":
+        return bare
+    return f"{scope}::{bare}"
+
 
 def _parse_file_worker(file_path: str):
     """
@@ -290,11 +382,14 @@ def _parse_file_worker(file_path: str):
                               → tree-sitter AST (language-aware, fast)
       • everything else      → google-re2 / stdlib regex fallback
 
-    Returns: (file_path, lines, definitions, usages)
+    Returns: (file_path, lines, definitions, usages, scope_map)
+
+    ``scope_map`` maps (bare_name, line) → scoped_name for every definition.
+    Config/regex paths return an empty scope_map (module-level names only).
     """
     try:
         if os.path.getsize(file_path) > _MAX_SIZE:
-            return file_path, [], [], []
+            return file_path, [], [], [], {}
 
         with open(file_path, "rb") as fh:
             raw = fh.read()
@@ -306,7 +401,7 @@ def _parse_file_worker(file_path: str):
         if ext in _CONFIG_EXTS or fname in _CONFIG_NAMES:
             lines = raw.decode("utf-8", errors="ignore").splitlines(keepends=True)
             defs, usgs = _parse_config(file_path, lines)
-            return file_path, lines, defs, usgs
+            return file_path, lines, defs, usgs, {}
 
         # ── Tree-sitter AST path (15+ languages) ─────────────────────────────
         parser = _ts_parser(ext)
@@ -317,30 +412,38 @@ def _parse_file_worker(file_path: str):
                 def_q, id_q = _TS_QUERIES[ext]
 
                 definitions, def_set = [], set()
+                scope_map = {}
+                local_defs_by_scope = {}
                 for node, cap in _caps(def_q, tree.root_node):
                     if cap == "n":
-                        name  = node.text.decode("utf-8", errors="ignore")
+                        bare  = node.text.decode("utf-8", errors="ignore")
                         ln    = node.start_point[0] + 1
-                        definitions.append((name, ln))
-                        def_set.add((name, ln))
+                        scope = _get_enclosing_scope(node, ext)
+                        sname = _scoped_name(scope, bare)
+                        definitions.append((sname, ln))
+                        def_set.add((bare, ln))
+                        scope_map[(bare, ln)] = sname
+                        local_defs_by_scope.setdefault(scope, set()).add(bare)
 
                 usages = []
                 for node, cap in _caps(id_q, tree.root_node):
                     if cap == "id":
-                        tok = node.text.decode("utf-8", errors="ignore")
-                        ln  = node.start_point[0] + 1
-                        # Only skip this token if this exact line IS a definition.
-                        # Allow same-file usages (e.g. module.exports shorthand,
-                        # console.log references) even when tok is in def_set.
-                        if (tok, ln) not in def_set:
-                            usages.append((tok, ln))
+                        bare = node.text.decode("utf-8", errors="ignore")
+                        ln   = node.start_point[0] + 1
+                        if (bare, ln) not in def_set:
+                            scope = _get_enclosing_scope(node, ext)
+                            if bare in local_defs_by_scope.get(scope, set()):
+                                usages.append((_scoped_name(scope, bare), ln))
+                            else:
+                                usages.append((bare, ln))
 
-                return file_path, lines, definitions, usages
+                return file_path, lines, definitions, usages, scope_map
             except Exception:
                 pass  # fall through to regex
 
         # ── Regex path (other languages) ──────────────────────────────────────
         # Regex fallback uses only RE2-compatible patterns (_SIMPLE_PAT, no backrefs)
+        # No scope awareness — regex cannot determine enclosing function.
         try:
             import re2 as _re_w
         except ImportError:
@@ -364,10 +467,10 @@ def _parse_file_worker(file_path: str):
                 if tok != dv:
                     usgs.append((tok, ln))
 
-        return file_path, lines, defs, usgs
+        return file_path, lines, defs, usgs, {}
 
     except Exception:
-        return file_path, [], [], []
+        return file_path, [], [], [], {}
 
 
 # ── Graph adapter (rustworkx with NetworkX fallback) ──────────────────────────
@@ -511,6 +614,8 @@ class CodeGraph:
         self.file_cache:   dict = {}
         self._file_mtimes: dict = {}
         self._file_to_vars: dict = {}
+        # (file_path, bare_name, line) → scoped graph key (e.g. func_a::x)
+        self._scope_map:   dict = {}
 
         # Main process: use stdlib re for _ASSIGN_PAT (supports \2 backreference)
         import re as _stdlib_re
@@ -552,6 +657,9 @@ class CodeGraph:
             self._graph.remove_node(fp)
         self.file_cache.pop(fp, None)
         self._file_mtimes.pop(fp, None)
+        stale = [k for k in self._scope_map if k[0] == fp]
+        for k in stale:
+            del self._scope_map[k]
 
     # ── File cache ────────────────────────────────────────────────────────────
 
@@ -581,6 +689,7 @@ class CodeGraph:
             "defined_vars": self.defined_vars,
             "file_mtimes":  self._file_mtimes,
             "file_to_vars": self._file_to_vars,
+            "scope_map":    self._scope_map,
         }
         path = os.path.join(repo_path, _INDEX_FILE)
         try:
@@ -605,6 +714,7 @@ class CodeGraph:
             self.defined_vars  = payload["defined_vars"]
             self._file_mtimes  = payload["file_mtimes"]
             self._file_to_vars = payload["file_to_vars"]
+            self._scope_map    = payload.get("scope_map", {})
             n, e = self._graph.stats()
             log.info("Index loaded — %d nodes  %d edges", n, e)
             return True
@@ -681,21 +791,19 @@ class CodeGraph:
             for r in pool.map(_parse_file_worker, file_list, chunksize=chunk):
                 parsed.append(r)
 
-        # Phase 2: register definitions
-        for fp, lines, defs, _ in parsed:
+        # Phase 2: register definitions + merge scope maps
+        for fp, lines, defs, _, smap in parsed:
             self.file_cache[fp]   = lines
             self._file_mtimes[fp] = cur_mtimes.get(fp, 0)
             self._graph.ensure_node(fp)
             for name, ln in defs:
                 self.add_definition(name, fp, ln)
+            for (bare, line), scoped in smap.items():
+                self._scope_map[(fp, bare, line)] = scoped
 
-        # Phase 3: register usages
-        # Build per-file def_sets so same-file usages (e.g. module.exports
-        # shorthand, console.log references) are registered correctly.
-        # A token is a usage if it is NOT the defining occurrence (tok, ln)
-        # in the same file, but IS a known defined variable somewhere.
-        for fp, _, defs, usages in parsed:
-            local_def_set = set(defs)          # set of (name, line) pairs
+        # Phase 3: register usages (names are scope-qualified by _parse_file_worker)
+        for fp, _, defs, usages, _ in parsed:
+            local_def_set = set(defs)
             for tok, ln in usages:
                 if (tok, ln) not in local_def_set and tok in self.defined_vars:
                     self.add_usage(tok, fp, ln)
@@ -793,14 +901,35 @@ class CodeGraph:
 
 # ── Secret handling ───────────────────────────────────────────────────────────
 
-def load_secrets(path: str):
+def load_secrets(path: str) -> list:
+    """Load findings list from JSON array or {\"results\": [...]} wrapper."""
     try:
         with open(path, "rb") as fh:
-            return _json_loads(fh.read())
+            data = _json_loads(fh.read())
     except FileNotFoundError:
         log.error("Secrets file not found: %s", path); sys.exit(1)
     except Exception as e:
         log.error("Cannot parse secrets file: %s", e); sys.exit(1)
+
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict) and isinstance(data.get("results"), list):
+        return data["results"]
+    log.error("Secrets file must be a JSON array or object with 'results' list: %s", path)
+    sys.exit(1)
+
+
+def line_only_context(cg: "CodeGraph", def_file: str, def_line: int) -> dict:
+    """Fallback context for config/INI secrets that lack assignable variable names."""
+    if not def_file or not def_line:
+        return {"defined_in": [], "used_in": []}
+    snippets = cg.get_code_window(def_file, def_line, 2)
+    if not snippets:
+        return {"defined_in": [], "used_in": []}
+    return {
+        "defined_in": [{"file": def_file, "code_snippet": snippets}],
+        "used_in": [],
+    }
 
 
 def extract_var_and_value(secret: dict, file_cache: dict,
@@ -844,6 +973,7 @@ def analyze(repo_path: str, secrets_path: str,
 
     secrets = load_secrets(secrets_path)
     results = []
+    passthrough = 0
     for s in secrets:
         if not s.get("file") or not s.get("line"):
             log.debug("Skipping secret without file/line: %s", s.get("rule", s))
@@ -858,16 +988,29 @@ def analyze(repo_path: str, secrets_path: str,
         def_file  = s.get("file")
         def_line  = s.get("line")
 
+        # Each secret becomes its own JSON object — never combined with others.
+        # Downstream merge expects 1:1 passthrough; preserve fingerprint and
+        # other fields from finding_cache split even when AST context is empty.
+        r = dict(s)
+
         if not var_name:
+            r["context"] = line_only_context(cg, def_file, def_line)
+            results.append(r)
+            passthrough += 1
             continue
 
-        # Each secret becomes its own JSON object — never combined with others.
-        r = dict(s)
-        if var_name and var_name in cg.defined_vars:
+        # Resolve bare name → scope-qualified graph key (e.g. func_a::x).
+        graph_var = var_name
+        if def_file and def_line:
+            graph_var = cg._scope_map.get(
+                (def_file, var_name, def_line), var_name
+            )
+
+        if graph_var and graph_var in cg.defined_vars:
             # Pass def_file + def_line so get_context scopes defined_in to
             # exactly this secret's location, not every occurrence of the name.
             r["context"] = cg.get_context(
-                var_name,
+                graph_var,
                 def_file=def_file,
                 def_line=def_line,
             )
@@ -907,7 +1050,12 @@ def analyze(repo_path: str, secrets_path: str,
 
         results.append(r)
 
-    log.info("Analyzed %d secrets", len(results))
+    log.info(
+        "Analyzed %d secrets (%d with variable context, %d line-only passthrough)",
+        len(results),
+        len(results) - passthrough,
+        passthrough,
+    )
     return results
 
 
