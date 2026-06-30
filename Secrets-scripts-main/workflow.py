@@ -373,7 +373,7 @@ _VERDICT_LABELS: dict[str, str] = {
     "false_positive": "Likely false positive",
     "VALID_CANDIDATE": "Valid candidate",
     "FALSE_POSITIVE": "False positive",
-    "LOW_CONFIDENCE": "Low confidence",
+    "Need_Human_Review": "Needs human review",
     "needs_human_review": "Needs human review",
     "likely_false_positive": "Likely false positive",
     "inconclusive": "Needs human review",

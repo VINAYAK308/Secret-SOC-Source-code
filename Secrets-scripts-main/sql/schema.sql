@@ -113,7 +113,6 @@ CREATE TABLE IF NOT EXISTS secret_validations (
     verdict_legacy    TEXT,                    -- JSON validation.verdict_legacy
     confidence        REAL,                    -- JSON validation.confidence
     risk_score        SMALLINT,                -- JSON validation.risk_score
-    is_likely_active  TEXT,                    -- JSON validation.is_likely_active
     secret_kind       TEXT,                    -- JSON validation.secret_kind
     reasoning         TEXT,                    -- JSON validation.reasoning
     evidence          TEXT[],                  -- JSON validation.evidence
@@ -122,21 +121,17 @@ CREATE TABLE IF NOT EXISTS secret_validations (
 
     CONSTRAINT chk_verdict CHECK (
         verdict IS NULL OR verdict IN
-            ('VALID_CANDIDATE', 'FALSE_POSITIVE', 'LOW_CONFIDENCE')
+            ('VALID_CANDIDATE', 'FALSE_POSITIVE', 'Need_Human_Review')
     ),
     CONSTRAINT chk_verdict_legacy CHECK (
         verdict_legacy IS NULL OR verdict_legacy IN
             ('true_positive', 'false_positive', 'HUMAN_REVIEW_REQUIRED')
-    ),
-    CONSTRAINT chk_is_likely_active CHECK (
-        is_likely_active IS NULL OR is_likely_active IN ('true', 'false', 'unknown')
     ),
     CONSTRAINT chk_risk_score CHECK (risk_score IS NULL OR (risk_score BETWEEN 1   AND 10)),
     CONSTRAINT chk_confidence CHECK (confidence IS NULL OR (confidence BETWEEN 0.0 AND 1.0))
 );
 CREATE INDEX IF NOT EXISTS idx_secret_validations_secret_id ON secret_validations(secret_id);
 CREATE INDEX IF NOT EXISTS idx_secret_validations_verdict   ON secret_validations(verdict);
-CREATE INDEX IF NOT EXISTS idx_secret_validations_active    ON secret_validations(is_likely_active);
 CREATE INDEX IF NOT EXISTS idx_secret_validations_risk      ON secret_validations(risk_score);
 
 -- secret_status_history table removed — workflow state is now `secrets.secret_status`.

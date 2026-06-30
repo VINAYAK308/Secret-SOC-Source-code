@@ -120,6 +120,16 @@ Optional filters applied after Groq validation:
 
 Set either variable to `0` to disable that filter.
 
+Groq token usage (optional, in `.env`):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `GROQ_MAX_TOKENS` | `220` | Max output tokens per validation API call |
+| `GROQ_VALIDATION_RETRIES` | `6` | Retries per finding on rate-limit / transient errors |
+| `GROQ_VALIDATION_WORKERS` | `1` | Parallel validation workers (`1` reduces 429 errors) |
+
+CLI flags `--max-tokens`, `--retries`, and `--workers` override these env values when provided.
+
 These thresholds are used when:
 - annotating validation results in `validate_findings.py`
 - filtering enriched output in `attribute_secrets.py`

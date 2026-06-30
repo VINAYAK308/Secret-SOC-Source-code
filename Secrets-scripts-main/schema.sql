@@ -177,7 +177,6 @@ CREATE TABLE IF NOT EXISTS secret_validations (
     verdict_legacy    TEXT,
     confidence        REAL,
     risk_score        SMALLINT,
-    is_likely_active  TEXT,
     secret_kind       TEXT,
     reasoning         TEXT,
     evidence          TEXT[],
@@ -188,16 +187,13 @@ CREATE TABLE IF NOT EXISTS secret_validations (
     CONSTRAINT uq_secret_validations_secret_id UNIQUE (secret_id),
     CONSTRAINT chk_verdict CHECK (
         verdict IS NULL OR verdict IN (
-            'VALID_CANDIDATE', 'FALSE_POSITIVE', 'LOW_CONFIDENCE'
+            'VALID_CANDIDATE', 'FALSE_POSITIVE', 'Need_Human_Review'
         )
     ),
     CONSTRAINT chk_verdict_legacy CHECK (
         verdict_legacy IS NULL OR verdict_legacy IN (
             'true_positive', 'false_positive', 'HUMAN_REVIEW_REQUIRED'
         )
-    ),
-    CONSTRAINT chk_is_likely_active CHECK (
-        is_likely_active IS NULL OR is_likely_active IN ('true', 'false', 'unknown')
     ),
     CONSTRAINT chk_risk_score CHECK (
         risk_score IS NULL OR risk_score BETWEEN 1 AND 10
@@ -208,7 +204,6 @@ CREATE TABLE IF NOT EXISTS secret_validations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_secret_validations_verdict ON secret_validations(verdict);
-CREATE INDEX IF NOT EXISTS idx_secret_validations_active  ON secret_validations(is_likely_active);
 CREATE INDEX IF NOT EXISTS idx_secret_validations_risk    ON secret_validations(risk_score);
 
 -- -------------------------------------------------------------
@@ -405,3 +400,20 @@ DROP TRIGGER IF EXISTS trg_secret_validations_updated_at ON secret_validations;
 CREATE TRIGGER trg_secret_validations_updated_at
     BEFORE UPDATE ON secret_validations
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Migrate legacy verdict label (LOW_CONFIDENCE -> Need_Human_Review)
+UPDATE secret_validations
+SET verdict = 'Need_Human_Review'
+WHERE verdict = 'LOW_CONFIDENCE';
+
+ALTER TABLE secret_validations DROP CONSTRAINT IF EXISTS chk_verdict;
+ALTER TABLE secret_validations ADD CONSTRAINT chk_verdict CHECK (
+    verdict IS NULL OR verdict IN (
+        'VALID_CANDIDATE', 'FALSE_POSITIVE', 'Need_Human_Review'
+    )
+);
+
+-- Drop removed is_likely_active column (legacy)
+DROP INDEX IF EXISTS idx_secret_validations_active;
+ALTER TABLE secret_validations DROP CONSTRAINT IF EXISTS chk_is_likely_active;
+ALTER TABLE secret_validations DROP COLUMN IF EXISTS is_likely_active;

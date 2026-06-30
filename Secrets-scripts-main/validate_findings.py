@@ -25,6 +25,31 @@ if not GROQ_API_KEY:
     raise Exception("GROQ_API_KEY not found in environment")
 
 
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return max(minimum, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def get_groq_max_tokens() -> int:
+    """Max output tokens per Groq validation call (GROQ_MAX_TOKENS)."""
+    return _env_int("GROQ_MAX_TOKENS", 220, minimum=32)
+
+
+def get_groq_validation_retries() -> int:
+    """Retries per finding on rate-limit / transient errors (GROQ_VALIDATION_RETRIES)."""
+    return _env_int("GROQ_VALIDATION_RETRIES", 6, minimum=1)
+
+
+def get_groq_validation_workers() -> int:
+    """Parallel Groq workers (GROQ_VALIDATION_WORKERS; use 1 to reduce 429 errors)."""
+    return _env_int("GROQ_VALIDATION_WORKERS", 1, minimum=1)
+
+
 # ---------------- HELPERS ----------------
 
 def load_json(path):
@@ -301,12 +326,97 @@ def build_validation_payload(item):
     return {k: v for k, v in payload.items() if v is not None}
 
 
+# Fields required on the finding before calling Groq
+REQUIRED_INPUT_FIELDS = ("secret", "file", "line", "tool", "rule")
+
+# Fields the LLM must return explicitly (no defaults) before confidence is accepted
+REQUIRED_MODEL_FIELDS = (
+    "verdict", "confidence", "risk_score", "secret_kind", "reasoning", "evidence",
+)
+
+VALID_VERDICTS = {"VALID_CANDIDATE", "FALSE_POSITIVE", "Need_Human_Review"}
+
+
+def _field_present(val) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, str) and not val.strip():
+        return False
+    if isinstance(val, list) and len(val) == 0:
+        return False
+    return True
+
+
+def check_finding_input(item):
+    """
+    Verify finding has all parameters needed for validation.
+    Returns (ok, missing_fields, payload).
+    """
+    if not isinstance(item, dict):
+        return False, list(REQUIRED_INPUT_FIELDS), None
+
+    missing = [f for f in REQUIRED_INPUT_FIELDS if not _field_present(item.get(f))]
+    if missing:
+        return False, missing, None
+
+    try:
+        if int(item.get("line")) < 1:
+            if "line" not in missing:
+                missing.append("line")
+    except (TypeError, ValueError):
+        if "line" not in missing:
+            missing.append("line")
+
+    if missing:
+        return False, missing, None
+
+    return True, [], build_validation_payload(item)
+
+
+def check_model_response(parsed):
+    """
+    Verify Groq returned every required field with valid types/ranges.
+    Confidence is only accepted when this check passes.
+    Returns (ok, missing_fields, validation_errors).
+    """
+    if not isinstance(parsed, dict):
+        return False, list(REQUIRED_MODEL_FIELDS), ["Model output is not a JSON object"]
+
+    missing = [f for f in REQUIRED_MODEL_FIELDS if not _field_present(parsed.get(f))]
+    errors = []
+
+    verdict = str(parsed.get("verdict", "")).strip()
+    if "verdict" not in missing and verdict not in VALID_VERDICTS:
+        errors.append(f"invalid verdict: {verdict!r}")
+
+    if "confidence" not in missing:
+        try:
+            confidence = float(parsed.get("confidence"))
+            if not (0.0 <= confidence <= 1.0):
+                errors.append("confidence must be between 0.0 and 1.0")
+        except (TypeError, ValueError):
+            errors.append("confidence is not a valid number")
+
+    if "risk_score" not in missing:
+        try:
+            risk = int(parsed.get("risk_score"))
+            if not (1 <= risk <= 10):
+                errors.append("risk_score must be an integer between 1 and 10")
+        except (TypeError, ValueError):
+            errors.append("risk_score is not a valid integer")
+
+    if "evidence" not in missing and not isinstance(parsed.get("evidence"), list):
+        errors.append("evidence must be a JSON array")
+
+    return len(missing) == 0 and len(errors) == 0, missing, errors
+
+
 def to_legacy_verdict(v):
     """
     Legacy mapping:
       VALID_CANDIDATE -> true_positive
       FALSE_POSITIVE -> false_positive
-      LOW_CONFIDENCE -> HUMAN_REVIEW_REQUIRED
+      Need_Human_Review -> HUMAN_REVIEW_REQUIRED
     """
     if v == "VALID_CANDIDATE":
         return "true_positive"
@@ -319,38 +429,30 @@ def normalize_model_output(parsed):
     if not isinstance(parsed, dict):
         return {"ok": False, "error": "Model output JSON is not an object"}
 
-    verdict = str(parsed.get("verdict", "LOW_CONFIDENCE")).strip()
-    if verdict not in {"VALID_CANDIDATE", "FALSE_POSITIVE", "LOW_CONFIDENCE"}:
-        verdict = "LOW_CONFIDENCE"
+    complete, missing, errors = check_model_response(parsed)
+    if not complete:
+        return {
+            "ok": False,
+            "error": "Incomplete or invalid model response",
+            "missing_fields": missing,
+            "validation_errors": errors,
+        }
 
-    try:
-        confidence = float(parsed.get("confidence", 0.5))
-    except Exception:
-        confidence = 0.5
-    confidence = max(0.0, min(1.0, confidence))
-
-    try:
-        risk_score = int(parsed.get("risk_score", 5))
-    except Exception:
-        risk_score = 5
-    risk_score = max(1, min(10, risk_score))
-
-    is_likely_active = str(parsed.get("is_likely_active", "unknown")).lower()
-    if is_likely_active not in {"true", "false", "unknown"}:
-        is_likely_active = "unknown"
+    verdict = str(parsed.get("verdict")).strip()
+    confidence = max(0.0, min(1.0, float(parsed.get("confidence"))))
+    risk_score = max(1, min(10, int(parsed.get("risk_score"))))
 
     evidence = parsed.get("evidence", [])
     if not isinstance(evidence, list):
         evidence = [str(evidence)]
 
     return {
-        "ok": bool(parsed.get("ok", True)),
+        "ok": True,
         "verdict": verdict,
         "verdict_legacy": to_legacy_verdict(verdict),
         "confidence": confidence,
         "risk_score": risk_score,
-        "is_likely_active": is_likely_active,
-        "secret_kind": str(parsed.get("secret_kind", "unknown")),
+        "secret_kind": str(parsed.get("secret_kind")).strip(),
         "reasoning": str(parsed.get("reasoning", parsed.get("rationale", ""))).strip(),
         "evidence": [str(x) for x in evidence[:5]],
     }
@@ -368,11 +470,10 @@ def apply_deterministic_overrides(item, validation):
     secret = str(item.get("secret", "") or "")
     secret_upper = secret.upper()
 
-    validation.setdefault("verdict", "LOW_CONFIDENCE")
+    validation.setdefault("verdict", "Need_Human_Review")
     validation.setdefault("verdict_legacy", "HUMAN_REVIEW_REQUIRED")
     validation.setdefault("confidence", 0.5)
     validation.setdefault("risk_score", 5)
-    validation.setdefault("is_likely_active", "unknown")
     validation.setdefault("secret_kind", "unknown")
     validation.setdefault("evidence", [])
 
@@ -385,16 +486,14 @@ def apply_deterministic_overrides(item, validation):
         "CHANGEME", "PLACEHOLDER", "TESTKEY", "SAMPLE"
     ]
     if any(marker in secret_upper for marker in placeholder_markers):
-        validation["is_likely_active"] = "false"
-        validation["verdict"] = "LOW_CONFIDENCE"
+        validation["verdict"] = "Need_Human_Review"
         validation["risk_score"] = min(int(validation.get("risk_score", 5)), 5)
         validation["confidence"] = min(float(validation.get("confidence", 0.5)), 0.7)
         validation["evidence"].append("Deterministic override: placeholder marker detected")
 
     # Rule 2: known test patterns (substring-based to catch prefixed strings)
     if "sk_test_" in secret:
-        validation["is_likely_active"] = "false"
-        validation["verdict"] = "LOW_CONFIDENCE"
+        validation["verdict"] = "Need_Human_Review"
         validation["secret_kind"] = "stripe_test_key"
         validation["risk_score"] = min(int(validation.get("risk_score", 5)), 5)
         validation["evidence"].append("Deterministic override: sk_test_ indicates test credential")
@@ -402,10 +501,8 @@ def apply_deterministic_overrides(item, validation):
     # Rule 3: educational/demo context hints
     context_blob = json.dumps(item.get("context", {})).lower()
     if ("educational purposes" in context_blob) or ("deliberately exposed secrets" in context_blob):
-        if validation.get("is_likely_active") == "true":
-            validation["is_likely_active"] = "false"
         if validation.get("verdict") == "VALID_CANDIDATE":
-            validation["verdict"] = "LOW_CONFIDENCE"
+            validation["verdict"] = "Need_Human_Review"
         validation["risk_score"] = min(int(validation.get("risk_score", 5)), 6)
         validation["evidence"].append("Deterministic override: educational/demo context detected")
 
@@ -437,17 +534,21 @@ def apply_deterministic_overrides(item, validation):
         validation["risk_score"] = 5
 
     # keep legacy verdict in sync
-    validation["verdict_legacy"] = to_legacy_verdict(validation.get("verdict", "LOW_CONFIDENCE"))
+    validation["verdict_legacy"] = to_legacy_verdict(validation.get("verdict", "Need_Human_Review"))
     return validation
 
 
-def call_groq(item, retries=6, max_tokens=220):
-    validation_input = build_validation_payload(item)
-    prompt = f"""
-Role: You are a Senior Security Analyst specializing in Secret Detection and False Positive Reduction.
+def build_system_prompt(validation_input, confidence_min, severity_min):
+    """System message: analyst instructions + finding input parameters."""
+    validation_input_json = json.dumps(validation_input, indent=2)
+    return f"""Role: You are a Senior Security Analyst specializing in Secret Detection and False Positive Reduction.
 
 Task:
 Evaluate one candidate secret finding and determine whether it is likely a real actionable credential, a benign false positive, or ambiguous.
+
+Pipeline thresholds (from .env: CONFIDENCE_MIN, SEVERITY_MIN):
+- confidence_min: {confidence_min}
+- severity_min: {severity_min}
 
 Evaluation Criteria:
 1) Realism: Does the string resemble a real credential (length, entropy, provider-specific format/prefix)?
@@ -461,31 +562,57 @@ Evaluation Criteria:
 Classification Mapping:
 - VALID_CANDIDATE: likely genuine credential pattern and potentially actionable.
 - FALSE_POSITIVE: clearly dummy/example/non-secret match.
-- LOW_CONFIDENCE: ambiguous; cannot confidently classify.
+- Need_Human_Review: ambiguous; cannot confidently classify.
 
 Return ONLY strict JSON with this schema:
 {{
   "ok": true,
-  "verdict": "VALID_CANDIDATE|FALSE_POSITIVE|LOW_CONFIDENCE",
+  "verdict": "VALID_CANDIDATE|FALSE_POSITIVE|Need_Human_Review",
   "confidence": 0.0,
   "risk_score": 1,
-  "is_likely_active": "true|false|unknown",
   "secret_kind": "string",
   "reasoning": "brief explanation",
   "evidence": ["point 1", "point 2"]
 }}
 
 Rules:
-- confidence must be 0.0 to 1.0
-- risk_score must be integer 1 to 10
-- If placeholder/demo/test signals exist, prefer FALSE_POSITIVE or LOW_CONFIDENCE (not VALID_CANDIDATE).
+- ALL schema fields are required — do not omit any field.
+- confidence must be 0.0 to 1.0 (required; reflects how certain you are in the verdict)
+- risk_score must be integer 1 to 10 (required)
+- evidence must be a non-empty JSON array (required)
+- reasoning must be a non-empty string (required)
+- secret_kind must be a non-empty string (required)
+- If placeholder/demo/test signals exist, prefer FALSE_POSITIVE or Need_Human_Review (not VALID_CANDIDATE).
 - Presence in code alone is insufficient to mark active.
-- If uncertain, choose LOW_CONFIDENCE.
+- If uncertain, choose Need_Human_Review.
 - No markdown, no extra text, JSON only.
 
-Finding:
-{json.dumps(validation_input, indent=2)}
-"""
+Finding under review:
+{validation_input_json}"""
+
+
+def build_user_prompt():
+    return (
+        "Evaluate the finding provided in the system instructions. "
+        "Return only valid JSON matching the required schema."
+    )
+
+
+def call_groq(item, retries=6, max_tokens=220):
+    input_ok, input_missing, validation_input = check_finding_input(item)
+    if not input_ok:
+        return {
+            "ok": False,
+            "error": "Finding missing required input fields for validation",
+            "missing_fields": input_missing,
+        }
+
+    system_prompt = build_system_prompt(
+        validation_input,
+        confidence_min=get_confidence_min(),
+        severity_min=get_severity_min(),
+    )
+    user_prompt = build_user_prompt()
 
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
@@ -497,8 +624,8 @@ Finding:
         "temperature": 0,
         "max_tokens": max_tokens,
         "messages": [
-            {"role": "system", "content": "Return only valid JSON. No markdown. No prose outside JSON."},
-            {"role": "user", "content": prompt},
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
         ],
     }
 
@@ -595,10 +722,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("input_json", help="Path to final-analysis.json")
     parser.add_argument("--output", default=None, help="Output file path")
-    parser.add_argument("--workers", type=int, default=1, help="Parallel workers (use 1 to reduce 429)")
-    parser.add_argument("--retries", type=int, default=6, help="Retries per finding")
-    parser.add_argument("--max-tokens", type=int, default=220, help="Max output tokens per call")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="Parallel workers (default: GROQ_VALIDATION_WORKERS env or 1)")
+    parser.add_argument("--retries", type=int, default=None,
+                        help="Retries per finding (default: GROQ_VALIDATION_RETRIES env or 6)")
+    parser.add_argument("--max-tokens", type=int, default=None,
+                        help="Max output tokens per call (default: GROQ_MAX_TOKENS env or 220)")
     args = parser.parse_args()
+
+    workers = args.workers if args.workers is not None else get_groq_validation_workers()
+    retries = args.retries if args.retries is not None else get_groq_validation_retries()
+    max_tokens = args.max_tokens if args.max_tokens is not None else get_groq_max_tokens()
 
     raw_data = load_json(args.input_json)
     data, findings = normalize_input_shape(raw_data)
@@ -606,14 +740,14 @@ def main():
     print(f"[*] Total findings: {len(findings)}")
     print(f"[*] Provider: Groq | Model: {GROQ_MODEL}")
     print(f"[*] Thresholds: confidence_min={get_confidence_min()} severity_min={get_severity_min()}")
-    print(f"[*] Workers={max(1, args.workers)} Retries={max(1, args.retries)} MaxTokens={max(32, args.max_tokens)}")
+    print(f"[*] Workers={workers} Retries={retries} MaxTokens={max_tokens}")
     print("[*] Running validation...")
 
     validated = process_findings(
         findings=findings,
-        workers=max(1, args.workers),
-        retries=max(1, args.retries),
-        max_tokens=max(32, args.max_tokens),
+        workers=workers,
+        retries=retries,
+        max_tokens=max_tokens,
     )
 
     data["results"] = validated

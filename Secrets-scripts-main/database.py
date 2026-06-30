@@ -214,20 +214,6 @@ def validate_finding(item: dict, index: int) -> bool:
     return True
 
 
-def normalize_is_likely_active(val):
-    """Store as TEXT: 'true' | 'false' | 'unknown'."""
-    if val is None:
-        return None
-    if val is True:
-        return "true"
-    if val is False:
-        return "false"
-    s = str(val).strip().lower()
-    if s in ("true", "false", "unknown"):
-        return s
-    return None
-
-
 def resolve_attribution(item: dict) -> tuple[str | None, str]:
     """Return (commit_hash, attribution_error) satisfying chk_attribution_result."""
     commit_hash = (item.get("commit") or "").strip() or None
@@ -548,10 +534,10 @@ def process(json_path: str, mark_stale_inactive: bool = True) -> None:
                 INSERT INTO secret_validations (
                     secret_id, validator_type, validator_model,
                     ok, verdict, verdict_legacy, confidence, risk_score,
-                    is_likely_active, secret_kind, reasoning, evidence,
+                    secret_kind, reasoning, evidence,
                     validated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
                 ON CONFLICT (secret_id) DO UPDATE SET
                     validator_type   = EXCLUDED.validator_type,
                     validator_model  = EXCLUDED.validator_model,
@@ -560,7 +546,6 @@ def process(json_path: str, mark_stale_inactive: bool = True) -> None:
                     verdict_legacy   = EXCLUDED.verdict_legacy,
                     confidence       = EXCLUDED.confidence,
                     risk_score       = EXCLUDED.risk_score,
-                    is_likely_active = EXCLUDED.is_likely_active,
                     secret_kind      = EXCLUDED.secret_kind,
                     reasoning        = EXCLUDED.reasoning,
                     evidence         = EXCLUDED.evidence,
@@ -576,9 +561,6 @@ def process(json_path: str, mark_stale_inactive: bool = True) -> None:
                     validation.get("verdict_legacy"),
                     validation.get("confidence"),
                     validation.get("risk_score"),
-                    normalize_is_likely_active(
-                        validation.get("is_likely_active")
-                    ),
                     validation.get("secret_kind"),
                     validation.get("reasoning"),
                     validation.get("evidence") or [],

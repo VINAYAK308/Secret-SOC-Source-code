@@ -18,7 +18,7 @@ Usage:
         [--blame-json blame.json] \\
         [--alert-json alert.json] \\
         [--alert-md alert.md] \\
-        [--filter-verdict VALID_CANDIDATE,LOW_CONFIDENCE] \\
+        [--filter-verdict VALID_CANDIDATE,Need_Human_Review] \\
         [--severity-min 1]
 """
 
@@ -248,7 +248,7 @@ def should_include(item, allowed_verdicts, severity_min, confidence_min):
     if not isinstance(item, dict):
         return False
     v = item.get("validation") or {}
-    verdict = v.get("verdict") or v.get("verdict_legacy") or "LOW_CONFIDENCE"
+    verdict = v.get("verdict") or v.get("verdict_legacy") or "Need_Human_Review"
     try:
         risk = int(v.get("risk_score", 0) or 0)
     except (ValueError, TypeError):
@@ -340,7 +340,6 @@ def build_alert_payload(attributed):
             "secret_preview": secret_preview,
             "verdict": v.get("verdict"), "verdict_legacy": v.get("verdict_legacy"),
             "risk_score": v.get("risk_score"),
-            "is_likely_active": v.get("is_likely_active"),
             "secret_kind": v.get("secret_kind"),
             "reasoning": v.get("reasoning"),
         }
@@ -433,8 +432,7 @@ def write_alert_markdown(path, attributed):
         out.append(f"### {i}. {attr.get('file','?')}:{attr.get('line','?')}")
         out.append("")
         out.append(f"- Verdict: `{v.get('verdict','?')}`  "
-                   f"Risk: `{v.get('risk_score','?')}`  "
-                   f"Active: `{v.get('is_likely_active','?')}`")
+                   f"Risk: `{v.get('risk_score','?')}`")
         out.append(f"- Secret kind: `{v.get('secret_kind','?')}`")
         out.append(f"- Secret (truncated): `{sp}`")
         if attr.get("ok"):
@@ -471,7 +469,7 @@ def main():
         help="Compact JSON alert with per-author summary (webhook/email friendly)")
     parser.add_argument("--alert-md", default=None,
         help="Markdown alert output path")
-    parser.add_argument("--filter-verdict", default="VALID_CANDIDATE,LOW_CONFIDENCE",
+    parser.add_argument("--filter-verdict", default="VALID_CANDIDATE,Need_Human_Review",
         help="Comma-separated verdicts to attribute. Use 'all' for everything.")
     parser.add_argument("--severity-min", type=int, default=None,
         help="Skip findings with risk_score below this value (default: SEVERITY_MIN env or 0)")
